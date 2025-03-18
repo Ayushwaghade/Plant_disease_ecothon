@@ -1,11 +1,25 @@
 from flask import Flask, request, jsonify
 import torch
+import joblib
 from torchvision import models, transforms
 from PIL import Image
+import pandas as pd
 import io
 import json
+import pandas as pd
+from crop_data import get_crop_info
+from weather import predict_weather
+from flask_cors import CORS 
+import datetime 
 
 app = Flask(__name__)
+CORS(app)  # Enable CORS for all routes
+
+# Load trained models
+rf_temp = joblib.load("rf_temperature.pkl")
+rf_humidity = joblib.load("rf_humidity.pkl")
+rf_rainfall = joblib.load("rf_rainfall.pkl")
+
 
 # Load the trained model
 MODEL_PATH = "plants9615_checkpoint.pth"
@@ -52,6 +66,27 @@ def process_image(image_bytes):
     image = Image.open(io.BytesIO(image_bytes))
     return transform(image).unsqueeze(0)
 
+
+@app.route('/getCropInfo', methods=['GET'])
+def cropDocInfo():
+    crop_name = request.args.get("crop_name")  # Get crop name from query params
+    if not crop_name:
+        return jsonify({"error": "Missing crop_name parameter"}), 400
+    
+    crop_info = get_crop_info(crop_name)
+    
+    if crop_info:
+        return jsonify({"crop_name": crop_name, "details": crop_info})
+    else:
+        return jsonify({"error": "Crop not found"}), 404
+
+df = pd.read_csv("crop_data.csv")  # Replace with your actual CSV file path
+
+@app.route('/getCrops', methods=['GET'])
+def get_crops():
+    crop_names = df["Crop Name"].unique().tolist()  # Extract unique crop names
+    return jsonify(crop_names)  # Return as JSON
+
 @app.route('/predict', methods=['POST'])
 def predict():
     if 'file' not in request.files:
@@ -72,6 +107,37 @@ def predict():
         class_name = idx_to_class.get(pred_idx, "Unknown Class")
     
     return jsonify({'prediction': class_name})
+
+@app.route("/weather", methods=["POST"])
+def weather():
+    try:
+        data = request.get_json()
+        date_str = data.get("date")
+
+        if not date_str:
+            return jsonify({"error": "Date is required"}), 400
+
+        # ✅ Parse the date string
+        date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+        day, month, year = date.day, date.month, date.year
+
+        # Create input DataFrame
+        features = pd.DataFrame([[day, month, year]], columns=["day", "month", "year"])
+
+        # Predict values
+        temp_pred = rf_temp.predict(features)[0]
+        humidity_pred = rf_humidity.predict(features)[0]
+        rainfall_pred = rf_rainfall.predict(features)[0]
+
+        return jsonify({
+            "temperature": round(temp_pred, 2),
+            "humidity": round(humidity_pred, 2),
+            "rainfall": round(rainfall_pred, 2)
+        })
+
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
 
 if __name__ == '__main__':
     app.run(debug=True)
