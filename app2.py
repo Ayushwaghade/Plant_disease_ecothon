@@ -6,7 +6,8 @@ from PIL import Image
 import pandas as pd
 import io
 import json
-import pandas as pd
+import cv2
+import numpy as np
 from crop_data import get_crop_info
 from weather import predict_weather
 from flask_cors import CORS 
@@ -19,7 +20,6 @@ CORS(app)  # Enable CORS for all routes
 rf_temp = joblib.load("rf_temperature.pkl")
 rf_humidity = joblib.load("rf_humidity.pkl")
 rf_rainfall = joblib.load("rf_rainfall.pkl")
-
 
 # Load the trained model
 MODEL_PATH = "plants9615_checkpoint.pth"
@@ -63,9 +63,28 @@ transform = transforms.Compose([
 ])
 
 def process_image(image_bytes):
+    """Convert image bytes into a preprocessed tensor."""
     image = Image.open(io.BytesIO(image_bytes))
     return transform(image).unsqueeze(0)
 
+def contains_leaf(image_bytes):
+    """Check if the image contains a leaf using color segmentation."""
+    image = Image.open(io.BytesIO(image_bytes))
+    image = np.array(image)
+
+    if image.ndim == 2:  # Convert grayscale images to RGB
+        image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+
+    hsv = cv2.cvtColor(image, cv2.COLOR_RGB2HSV)
+
+    # Define green color range (adjust if needed)
+    lower_green = np.array([25, 40, 40])  
+    upper_green = np.array([90, 255, 255])
+
+    mask = cv2.inRange(hsv, lower_green, upper_green)
+    leaf_pixels = cv2.countNonZero(mask)
+
+    return leaf_pixels > 5000  # Minimum threshold for leaf presence
 
 @app.route('/getCropInfo', methods=['GET'])
 def cropDocInfo():
@@ -94,19 +113,26 @@ def predict():
     
     file = request.files['file']
     img_bytes = file.read()
+
+    # ✅ Step 1: Check if the image contains a leaf before prediction
+    if not contains_leaf(img_bytes):
+        return jsonify({'prediction': "No Leaf Detected", 'confidence': 0.0})
+
+    # ✅ Step 2: Process image and make prediction
     image_tensor = process_image(img_bytes)
-    
+
     with torch.no_grad():
         output = model(image_tensor)
-        _, predicted = torch.max(output, 1)
+        probabilities = torch.nn.functional.softmax(output, dim=1)  # Convert logits to probabilities
+        confidence, predicted = torch.max(probabilities, 1)
         pred_idx = predicted.item()
-        
-        print("Predicted Index:", pred_idx)
-        print("Available Indices:", idx_to_class.keys())
-        
+        confidence = confidence.item()
+
+        print(f"Predicted Index: {pred_idx}, Confidence: {confidence:.2f}")
+
         class_name = idx_to_class.get(pred_idx, "Unknown Class")
-    
-    return jsonify({'prediction': class_name})
+
+    return jsonify({'prediction': class_name, 'confidence': round(confidence, 2)})
 
 @app.route("/weather", methods=["POST"])
 def weather():
@@ -137,7 +163,6 @@ def weather():
 
     except Exception as e:
         return jsonify({"error": str(e)}), 500
-
 
 if __name__ == '__main__':
     app.run(debug=True)
